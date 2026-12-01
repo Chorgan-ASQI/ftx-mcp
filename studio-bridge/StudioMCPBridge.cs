@@ -193,7 +193,13 @@ public class StudioMCPBridge : BaseNetLogic
     [ExportMethod]
     public void SetupProject()
     {
-        Log.Info("StudioBridge", "SetupProject: " + EnsureWebEngineCore(WebEnginePort, "0.0.0.0"));
+        var setupResult = EnsureWebEngineCore(WebEnginePort, "0.0.0.0");
+        if (setupResult.Contains("\"skipped\":[\""))
+            Log.Warning("StudioBridge", "SetupProject: some web-engine properties are not declared by " +
+                "this Studio's WebPresentationEngine type and were left at their defaults (set them " +
+                "in Studio if the canvas does not serve): " + setupResult);
+        else
+            Log.Info("StudioBridge", "SetupProject: " + setupResult);
         // this instance's bridge landed on a non-default port (i.e.
         // :8768 was already taken by another project's bridge), which is a
         // reasonable signal you're running more than one project at once - flag
@@ -9746,19 +9752,21 @@ public class StudioMCPBridge : BaseNetLogic
             //    GetVariable-null-on-a-fresh-instance trap the property setter handles).
             var eng = InformationModel.MakeObject("WebPresentationEngine", engType);
             ui.Children.Add(eng);
+            // Names the guarded setters refused to materialize (see SafeMaterialize).
+            var skipped = new List<string>();
 
-            SetIfPresent(eng, "Port", port);        // UInt16 var accepts Int32 (see SetPropertyInline)
-            SetIfPresent(eng, "IPAddress", ip);
-            SetIfPresent(eng, "Protocol", 0);       // 0 = HTTP
+            SetIfPresent(eng, "Port", port, skipped);        // UInt16 var accepts Int32 (see SetPropertyInline)
+            SetIfPresent(eng, "IPAddress", ip, skipped);
+            SetIfPresent(eng, "Protocol", 0, skipped);       // 0 = HTTP
             // MaxNumberOfConnections: a fresh MakeObject leaves this ABSENT (-> 0 -> the
             // deployed runtime refuses browser connections; the "not accessible" symptom).
             // Studio's own "Add Web presentation engine" sets 5 - match it so it serves.
-            SetIfPresent(eng, "MaxNumberOfConnections", WebEngineMaxConnections);
+            SetIfPresent(eng, "MaxNumberOfConnections", WebEngineMaxConnections, skipped);
 
             // StyleSheet -> the project DefaultStyleSheet so the canvas renders styled
             // (a fresh engine leaves it Null -> unstyled). Optional; skip if absent.
             var styleSheet = ResolveNode("UI/DefaultStyleSheet");
-            if (styleSheet != null) SetIfPresent(eng, "StyleSheet", styleSheet.NodeId);
+            if (styleSheet != null) SetIfPresent(eng, "StyleSheet", styleSheet.NodeId, skipped);
 
             // StartingUser -> the built-in Anonymous user at /Objects/Users/Anonymous, a
             // SYSTEM node OUTSIDE Project.Current (that's why a fresh project's own
@@ -9766,18 +9774,18 @@ public class StudioMCPBridge : BaseNetLogic
             // Resolve via the Objects root = Project.Current's Owner.
             bool anon = false;
             var anonUser = ResolveAnonymousUser();
-            if (anonUser != null) { SetIfPresent(eng, "StartingUser", anonUser.NodeId); anon = true; }
+            if (anonUser != null) { anon = SetIfPresent(eng, "StartingUser", anonUser.NodeId, skipped); }
 
             // AllowedLocalSources -> Studio's default asset allow-list (empty on a fresh
             // engine -> the runtime blocks images/fonts/css/js).
-            SetArrayIfPresent(eng, "AllowedLocalSources", WebEngineAllowedSources);
+            SetArrayIfPresent(eng, "AllowedLocalSources", WebEngineAllowedSources, skipped);
 
             // StartWindow -> the first window in the project, else leave unset.
             string startWinName = "";
             var startWin = FindFirstWindow(ui);
             if (startWin != null)
             {
-                SetIfPresent(eng, "StartWindow", startWin.NodeId);
+                SetIfPresent(eng, "StartWindow", startWin.NodeId, skipped);
                 startWinName = startWin.BrowseName;
             }
 
@@ -9785,7 +9793,8 @@ public class StudioMCPBridge : BaseNetLogic
                    port + ",\"protocol\":\"HTTP\",\"max_connections\":" + WebEngineMaxConnections +
                    ",\"styled\":" + Bool(styleSheet != null) + ",\"anonymous_user\":" + Bool(anon) +
                    ",\"allowed_sources\":" + WebEngineAllowedSources.Length +
-                   ",\"start_window\":\"" + JsonEscape(startWinName) + "\"}";
+                   ",\"start_window\":\"" + JsonEscape(startWinName) + "\"" +
+                   ",\"skipped\":[" + string.Join(",", skipped.Select(n => "\"" + JsonEscape(n) + "\"")) + "]}";
         }
         catch (Exception ex)
         {
@@ -9807,23 +9816,52 @@ public class StudioMCPBridge : BaseNetLogic
         return null;
     }
 
-    // Assign a String[] to a materialized-or-materializable array property.
-    private static void SetArrayIfPresent(IUANode node, string name, string[] values)
+    // Return the variable `name` on `node` only if it is safe to touch: already
+    // materialized, or declared by an ObjectType in the instance's UA supertype chain.
+    // Never fabricates an undeclared variable: GetOrCreateVariable on a name the UA
+    // type does not declare (or on a node attribute) creates an orphan that the
+    // renderer AVs on and kills Studio (0xC0000005) - the crash DeclaredPropertyGuard
+    // documents. SetupProject used to call GetOrCreateVariable unguarded, so any
+    // web-engine property whose UA declaration differs between Studio versions
+    // (observed: Studio 1.8.0.555 closing on Execute SetupProject) took Studio down.
+    // Unlike DeclaredPropertyGuard this does not require a CLR proxy match, because
+    // the WebUI proxy is resolved by reflection here and may be absent.
+    private static IUAVariable SafeMaterialize(IUANode node, string name)
     {
         var v = node.GetVariable(name);
-        if (v == null && node is IUAObject obj) v = obj.GetOrCreateVariable(name);
-        if (v != null) v.Value = new UAValue(values);
+        if (v != null) return v;
+        if (IsNodeAttributeName(name)) return null;
+        if (!(node is UAObject inst) || inst.ObjectType == null) return null;
+        IUAObjectType cur = inst.ObjectType;
+        for (int i = 0; cur != null && i < 20; i++, cur = cur.SuperType)
+            if (cur.GetVariable(name) != null)
+                return (node as IUAObject)?.GetOrCreateVariable(name);
+        return null;
     }
 
-    // Assign a value to a materialized-or-materializable property (node-model). The
+    // Assign a String[] to a materialized-or-type-declared array property. Records
+    // the name in `skipped` (and leaves it at its default) when that is not safe.
+    private bool SetArrayIfPresent(IUANode node, string name, string[] values, List<string> skipped)
+    {
+        var v = SafeMaterialize(node, name);
+        if (v == null) { skipped.Add(name); return false; }
+        v.Value = new UAValue(values);
+        return true;
+    }
+
+    // Assign a scalar to a materialized-or-type-declared property (node-model). The
     // param is UAValue (not object) so each call site's concrete type (int/string/
     // NodeId) implicitly converts - an `object` needs an explicit (UAValue) cast at
-    // the assignment site (CS0266); same reason CoerceRaw returns UAValue.
-    private static void SetIfPresent(IUANode node, string name, UAValue value)
+    // the assignment site (CS0266). Refuses array-typed properties (a scalar write to
+    // an array UA variable can crash Studio, see DeclaredArrayGuard) and records any
+    // refused name in `skipped`.
+    private bool SetIfPresent(IUANode node, string name, UAValue value, List<string> skipped)
     {
-        var v = node.GetVariable(name);
-        if (v == null && node is IUAObject obj) v = obj.GetOrCreateVariable(name);
-        if (v != null) v.Value = value;
+        if (DeclaredArrayGuard(node, name) != null) { skipped.Add(name); return false; }
+        var v = SafeMaterialize(node, name);
+        if (v == null) { skipped.Add(name); return false; }
+        v.Value = value;
+        return true;
     }
 
     // First window in the project (a StartWindow candidate). MainWindow is a direct

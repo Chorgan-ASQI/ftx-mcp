@@ -4,6 +4,10 @@ All notable changes to ftx-mcp. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). Per-release detail lives in
 `docs/release-notes-v<version>.md`.
 
+## [Unreleased]
+
+- **`SetupProject` no longer fabricates undeclared web-engine variables; it reports them instead (`studio-bridge/StudioMCPBridge.cs`, `service/tests/test_setup_project_guard.py`).** On Studio 1.8.0.555, `Execute SetupProject` closed Studio with no error (reproduced twice on a fresh project; `StartBridge` alone works). `EnsureWebEngineCore` configured the new `WebPresentationEngine` through `SetIfPresent` / `SetArrayIfPresent`, which called `GetOrCreateVariable` unguarded, the orphan-variable access violation `DeclaredPropertyGuard` already documents. New `SafeMaterialize` returns a variable only when it is already materialized or declared by an ObjectType in the instance's UA supertype chain, and never for a node attribute; `SetIfPresent` also refuses array-typed properties via `DeclaredArrayGuard`. Refused names are left at their defaults and listed in a new `skipped` array in the JSON result (`POST /bridge/setup/web-engine` included); `SetupProject` logs a Warning naming them. SDK members used are all already used elsewhere in the bridge (`IUANode.GetVariable`, `IUAObject.GetOrCreateVariable`, `UAObject.ObjectType`, `IUAObjectType.SuperType`, `IUAObjectType.GetVariable`). Source pins only, not compiled here: pending bench `build_check` on 1.7.4.32 and 1.8.0.555, then on a fresh 1.8 project run Execute SetupProject (expect no crash, a `SetupProject:` line in Studio Output, and `skipped` naming any property this Studio's type does not declare).
+
 ## [1.0.9] - 2026-10-15
 
 > Bench verification: every 1.0.9 entry was commissioned on a dedicated Studio bench (1.8.0.555 target, 1.7.4.32 regression smoke) in release rounds r1–r16 before tagging; a "pending bench verification" note inside an entry is the state at merge time, not at release (r16, 2026-10-14, verified PRD 0047: #53 #54 #55 #56).
